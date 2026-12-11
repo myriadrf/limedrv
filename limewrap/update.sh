@@ -1,3 +1,4 @@
 #!/usr/bin/env bash
-
-swig3.0 -cgo -go -intgosize 64 limewrap.i
+set -euo pipefail
+CFLAGS=$(pkg-config --cflags-only-I LimeSuite 2>/dev/null || echo "-I/usr/include")
+swig -cgo -go -intgosize 64 $CFLAGS limewrap.i

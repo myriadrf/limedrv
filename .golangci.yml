@@ -1,16 +1,11 @@
-# This file contains all available configuration options
-# with their default values.
+version: "2"
 
-# options for analysis running
 run:
+  timeout: 3m
 
-  # timeout for analysis, e.g. 30s, 5m, default is 1m
-  deadline: 1m
-
-  # exit code when at least one issue was found, default is 1
-  issues-exit-code: 1
-
-  skip-files:
-  - limewrap/limewrap.go
-
-
+linters:
+  default: standard
+  exclusions:
+    paths:
+      - limewrap/limewrap.go
+      - _examples

@@ -5,11 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"github.com/myriadrf/limedrv/limewrap"
-	"github.com/racerxdl/fastconvert"
 	"runtime"
 	"strings"
 	"unsafe"
+
+	"github.com/myriadrf/limedrv/limewrap"
+	"github.com/racerxdl/fastconvert"
 )
 
 const floatSize = 4
@@ -28,19 +29,30 @@ type channelMessage struct {
 }
 
 func FastI16BufferIQConvert(data []byte) []complex64 {
-	var i16samples = len(data) / 2
-	var out = make([]complex64, i16samples/2) // Each complex is 2 i16
-	var pos = 0
-	var itemsToRead = i16samples / 2
+	itemsToRead := len(data) / 4 // Each complex sample is 2 x int16 (4 bytes)
+	out := make([]complex64, itemsToRead)
+	const inv32768 = float32(1.0 / 32768.0)
 
+	pos := 0
 	for idx := 0; idx < itemsToRead; idx++ {
-		var r = int16(binary.LittleEndian.Uint16(data[pos : pos+2]))
-		var i = int16(binary.LittleEndian.Uint16(data[pos+2 : pos+4]))
-		out[idx] = complex(float32(r)/32768, float32(i)/32768)
+		r := int16(binary.LittleEndian.Uint16(data[pos : pos+2]))
+		i := int16(binary.LittleEndian.Uint16(data[pos+2 : pos+4]))
+		out[idx] = complex(float32(r)*inv32768, float32(i)*inv32768)
 		pos += 4
 	}
 
 	return out
+}
+
+func clampI16(v float32) int16 {
+	scaled := v * 32767.0
+	if scaled > 32767.0 {
+		return 32767
+	}
+	if scaled < -32768.0 {
+		return -32768
+	}
+	return int16(scaled)
 }
 
 func ConvertC64toI16(dst []int16, src []complex64) {
@@ -51,8 +63,8 @@ func ConvertC64toI16(dst []int16, src []complex64) {
 
 	for idx := 0; idx < samples; idx++ {
 		c := src[idx]
-		dst[idx*2+0] = int16(real(c) * 32768)
-		dst[idx*2+1] = int16(imag(c) * 32768)
+		dst[idx*2] = clampI16(real(c))
+		dst[idx*2+1] = clampI16(imag(c))
 	}
 }
 
@@ -62,38 +74,35 @@ func streamTXLoop(ctx context.Context, channel LMSChannel, txCb func([]complex64
 			fmt.Println("got panic recovered: ", r)
 		}
 	}()
-	//fmt.Fprintf(os.Stderr,"Worker Started")
-	running := true
+
 	sampleLength := floatSize
 	if channel.parent.IQFormat == FormatInt16 || channel.parent.IQFormat == FormatInt12 {
 		sampleLength = int16Size
 	}
 
 	var buffPtr uintptr
-	var buff interface{}
+	var i16buff []int16
+	var c64buff []complex64
 
 	if sampleLength == int16Size {
-		i16buff := make([]int16, fifoSize*2)
-		buff = i16buff
+		i16buff = make([]int16, fifoSize*2)
 		buffPtr = uintptr(unsafe.Pointer(&i16buff[0]))
 	} else {
-		c64buff := make([]complex64, fifoSize)
-		buff = c64buff
+		c64buff = make([]complex64, fifoSize)
 		buffPtr = uintptr(unsafe.Pointer(&c64buff[0]))
 	}
 
 	rxData := make([]complex64, fifoSize)
 
 	m := limewrap.NewLms_stream_meta_t()
+	defer limewrap.DeleteLms_stream_meta_t(m)
 	m.SetTimestamp(0)
 	m.SetFlushPartialPacket(false)
 	m.SetWaitForTimestamp(false)
-	//fmt.Fprintf(os.Stderr,"Worker Running")
-	for running {
+
+	for {
 		select {
-		case _ = <-ctx.Done():
-			//fmt.Fprintf(os.Stderr,"Worker Received stop", b)
-			running = false
+		case <-ctx.Done():
 			return
 		default:
 		}
@@ -102,19 +111,18 @@ func streamTXLoop(ctx context.Context, channel LMSChannel, txCb func([]complex64
 		}
 
 		if sampleLength == floatSize {
-			copy(buff.([]complex64), rxData)
+			copy(c64buff, rxData)
 		} else {
-			ConvertC64toI16(buff.([]int16), rxData)
+			ConvertC64toI16(i16buff, rxData)
 		}
 
-		runtime.LockOSThread()
 		sentSamples := limewrap.LMS_SendStream(channel.stream, buffPtr, fifoSize, m, samplesWait)
-		runtime.UnlockOSThread()
+		runtime.KeepAlive(i16buff)
+		runtime.KeepAlive(c64buff)
 
 		if sentSamples != fifoSize {
 			fmt.Printf("Error sending samples. Expected %d sent %d\n", fifoSize, sentSamples)
 		}
-		runtime.Gosched()
 	}
 }
 
@@ -124,8 +132,7 @@ func streamRXLoop(ctx context.Context, c chan<- channelMessage, channel LMSChann
 			fmt.Println("got panic recovered: ", r)
 		}
 	}()
-	//fmt.Fprintf(os.Stderr,"Worker Started")
-	running := true
+
 	sampleLength := floatSize
 	if channel.parent.IQFormat == FormatInt16 || channel.parent.IQFormat == FormatInt12 {
 		sampleLength = int16Size
@@ -134,21 +141,19 @@ func streamRXLoop(ctx context.Context, c chan<- channelMessage, channel LMSChann
 	buffPtr := uintptr(unsafe.Pointer(&buff[0]))
 
 	m := limewrap.NewLms_stream_meta_t()
+	defer limewrap.DeleteLms_stream_meta_t(m)
 	m.SetTimestamp(0)
 	m.SetFlushPartialPacket(false)
 	m.SetWaitForTimestamp(false)
-	//fmt.Println("Worker Running")
-	for running {
+
+	for {
 		select {
-		case _ = <-ctx.Done():
-			//fmt.Println("Worker Received stop")
-			running = false
+		case <-ctx.Done():
 			return
 		default:
 		}
-		runtime.LockOSThread()
 		recvSamples := limewrap.LMS_RecvStream(channel.stream, buffPtr, fifoSize, m, samplesWait)
-		runtime.UnlockOSThread()
+		runtime.KeepAlive(buff)
 
 		if recvSamples > 0 {
 			chunk := buff[:sampleLength*recvSamples*2]
@@ -158,10 +163,8 @@ func streamRXLoop(ctx context.Context, c chan<- channelMessage, channel LMSChann
 			}
 
 			if sampleLength == floatSize {
-				// Float32
 				cm.data = fastconvert.ByteArrayToComplex64Array(chunk)
 			} else {
-				// Int16
 				if send16 {
 					cm.data16 = fastconvert.ByteArrayToInt16LEArray(chunk)
 				} else {
@@ -169,13 +172,15 @@ func streamRXLoop(ctx context.Context, c chan<- channelMessage, channel LMSChann
 				}
 			}
 
-			c <- cm
+			select {
+			case c <- cm:
+			case <-ctx.Done():
+				return
+			}
 		} else if recvSamples == -1 {
 			fmt.Printf("Error receiving samples from channel %d\n", channel.parentIndex)
 		}
-		runtime.Gosched()
 	}
-	//fmt.Println("Worker stopped")
 }
 
 func createLms_range_t() limewrap.Lms_range_t {
@@ -187,8 +192,8 @@ func createLms_stream_t() limewrap.Lms_stream_t {
 }
 
 func idev2dev(deviceinfo i_deviceinfo) DeviceInfo {
-	var deviceStr = string(deviceinfo.DeviceName[:64])
-	var z = strings.Split(deviceStr, ",")
+	deviceStr := cleanString(string(deviceinfo.DeviceName[:64]))
+	z := strings.Split(deviceStr, ",")
 
 	var DeviceName string
 	var Media string
@@ -197,23 +202,21 @@ func idev2dev(deviceinfo i_deviceinfo) DeviceInfo {
 	var Serial string
 
 	for i := 0; i < len(z); i++ {
-		var k = strings.Split(z[i], "=")
+		k := strings.SplitN(z[i], "=", 2)
 		if len(k) == 1 {
-			DeviceName = k[0]
+			if DeviceName == "" {
+				DeviceName = cleanString(k[0])
+			}
 		} else {
-			switch strings.ToLower(strings.Trim(k[0], " ")) {
+			switch strings.ToLower(strings.TrimSpace(k[0])) {
 			case "media":
 				Media = cleanString(k[1])
-				break
 			case "module":
 				Module = cleanString(k[1])
-				break
 			case "addr":
 				Addr = cleanString(k[1])
-				break
 			case "serial":
 				Serial = cleanString(k[1])
-				break
 			}
 		}
 	}
@@ -227,7 +230,7 @@ func idev2dev(deviceinfo i_deviceinfo) DeviceInfo {
 		FirmwareVersion:     cleanString(string(deviceinfo.FirmwareVersion[:16])),
 		HardwareVersion:     cleanString(string(deviceinfo.HardwareVersion[:16])),
 		GatewareVersion:     cleanString(string(deviceinfo.GatewareVersion[:16])),
-		GatewareTargetBoard: cleanString(string(deviceinfo.GatewareTargetBoard[:16])),
+		GatewareTargetBoard: cleanString(string(deviceinfo.GatewareTargetBoard[:32])),
 		origDevInfo:         deviceinfo,
 	}
 }
